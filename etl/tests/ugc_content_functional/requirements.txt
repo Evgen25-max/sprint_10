@@ -1,0 +1,6 @@
+aiohttp==3.11.11
+asyncpg==0.30.0
+pytest==8.3.4
+pytest-asyncio==0.25.0
+PyJWT==2.10.1
+redis==5.2.1

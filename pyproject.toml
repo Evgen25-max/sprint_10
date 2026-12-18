@@ -1,0 +1,61 @@
+# pyproject.toml  (корень репозитория, на уровень выше etl)
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["etl/ugc-content/src", "etl/notifications"]
+extend-exclude = [
+    "tools",
+    "etl/app",
+    "etl/fastapi",
+    "etl/auth-service",
+    "etl/ugc-api",
+    "etl/ugc-etl",
+    "etl/research",
+    "etl/tests/functional",
+    "etl/tests/auth_functional",
+    "etl/tests/ugc_functional",
+    "etl/db-init",
+    "etl/configs",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["B008"]  # Depends(...) в дефолтах аргументов — идиома FastAPI
+
+[tool.ruff.lint.isort]
+# common/bridge/relay/worker — пакеты notifications; остальные уже были.
+known-first-party = [
+    "api", "core", "db", "db_work", "middleware", "models", "services",
+    "common", "bridge", "relay", "worker",
+]
+
+[tool.ruff.format]
+quote-style = "single"
+
+[tool.mypy]
+python_version = "3.10"
+mypy_path = "etl/ugc-content/src"
+files = ["etl/ugc-content/src"]
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_configs = true
+warn_return_any = false
+exclude = "alembic/versions"
+
+# Чужие пакеты с синтаксисом 3.12+ не анализируем под target 3.10
+[[tool.mypy.overrides]]
+module = ["deprecated", "deprecated.*", "opentelemetry.*"]
+follow_imports = "skip"
+ignore_errors = true
+
+[tool.pytest.ini_options]
+pythonpath = ["etl/ugc-content/src"]
+testpaths = ["etl/ugc-content/tests/unit"]
+addopts = "-q --ignore=etl/tests"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff.lint.per-file-ignores]
+# SQL-DDL в тройных кавычках обязан оставаться одной строкой: перенос
+# меняет текст запроса, а noqa внутрь строки попадёт в сам SQL.
+# Шаблон **/ ловит файл и при запуске из etl, и из корня репозитория.
+"**/const.py" = ["E501"]
