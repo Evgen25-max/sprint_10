@@ -1,0 +1,6 @@
+﻿Сценарий,PG p95,Mongo p95,PG p99,Mongo p99,Победитель
+user_likes,4.13,22.14,5.88,29.72,PG ×5
+film_likes_count,8.1,19.86,20.59,46.6,PG ×2.5
+film_avg_score,87.96,1221.91,229.56,3342.73,PG ×14
+user_bookmarks,3.91,18.82,4.77,23.19,PG ×5
+realtime_write_read,7.74,29.1,14.94,34.27,PG ×4
