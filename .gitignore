@@ -114,3 +114,8 @@ coverage.xml
 *.py,cover
 .hypothesis/
 .pytest_cache/
+.env.*
+!.env.example
+etl/app/.env
+etl/fastapi/.env
+etl/auth-service/.env
