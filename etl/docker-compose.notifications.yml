@@ -1,0 +1,458 @@
+# ============================================================================
+# OVERRIDE к базовому docker-compose.yml. Базовый файл НЕ меняется.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.notifications.yml up -d
+#   docker compose -f docker-compose.yml -f docker-compose.notifications.yml \
+#       --profile mail up -d          # + mailpit для реальной отправки писем
+#
+# Порядок старта (жёсткие зависимости, никакого «приняли и потеряли»):
+#   theatre-db healthy -> notifications-db-init -> notifications-migrations
+#   rabbitmq healthy   -> notifications-rabbit-init
+#   kafka healthy      -> notifications-kafka-init (топик auth.users)
+#   ...всё выше completed_successfully -> api / worker / bridge / relay
+# ============================================================================
+
+x-notifications-build: &notifications-build
+  context: ./notifications
+  dockerfile: Dockerfile
+
+# Общий env-блок: все процессы говорят с одними и теми же БД/брокером/auth.
+x-notifications-env: &notifications-env
+  NOTIFICATIONS_PROJECT_NAME: ${NOTIFICATIONS_PROJECT_NAME:-notifications}
+  NOTIFICATIONS_LOG_LEVEL: ${NOTIFICATIONS_LOG_LEVEL:-INFO}
+  # --- PostgreSQL: приложение под app-ролью, миграции под admin ---
+  NOTIFICATIONS_HOST: theatre-db
+  NOTIFICATIONS_PORT: 5432
+  NOTIFICATIONS_DB: ${NOTIFICATIONS_DB:-notifications_db}
+  NOTIFICATIONS_SCHEMA: ${NOTIFICATIONS_SCHEMA:-notifications}
+  NOTIFICATIONS_ADMIN_USER: ${NOTIFICATIONS_ADMIN_USER:-notifications_admin}
+  NOTIFICATIONS_ADMIN_PASSWORD: ${NOTIFICATIONS_ADMIN_PASSWORD:?set NOTIFICATIONS_ADMIN_PASSWORD in .env}
+  NOTIFICATIONS_APP_USER: ${NOTIFICATIONS_APP_USER:-notifications_app}
+  NOTIFICATIONS_APP_PASSWORD: ${NOTIFICATIONS_APP_PASSWORD:?set NOTIFICATIONS_APP_PASSWORD in .env}
+  POSTGRES_ECHO: ${POSTGRES_ECHO:-False}
+  PG_POOL_SIZE: ${PG_POOL_SIZE:-10}
+  PG_MAX_OVERFLOW: ${PG_MAX_OVERFLOW:-10}
+  PG_POOL_TIMEOUT: ${PG_POOL_TIMEOUT:-5}
+  PG_POOL_RECYCLE: ${PG_POOL_RECYCLE:-1800}
+  # --- RabbitMQ ---
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: 5672
+  RABBITMQ_USER: ${RABBITMQ_USER:-notifications}
+  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
+  RABBITMQ_VHOST: ${RABBITMQ_VHOST:-notifications}
+  RABBITMQ_PREFETCH_FANOUT: ${RABBITMQ_PREFETCH_FANOUT:-1}
+  RABBITMQ_PREFETCH_DELIVER: ${RABBITMQ_PREFETCH_DELIVER:-32}
+  # --- JWT и служебная интеграция ---
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env}
+  JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+  AUTH_SERVICE_URL: http://auth-service:8001
+  CATALOG_SERVICE_URL: http://service:8001
+  INTERNAL_API_KEY: ${INTERNAL_API_KEY:?set INTERNAL_API_KEY in .env}
+  REDIS_AUTH_HOST: auth-redis
+  REDIS_AUTH_PORT: 6380
+  REDIS_AUTH_PASSW: ${REDIS_AUTH_PASSW}
+  REDIS_AUTH_DB: ${REDIS_AUTH_DB:-1}
+  REDIS_CONNECT_TIMEOUT: ${REDIS_CONNECT_TIMEOUT:-5}
+  REDIS_SOCKET_TIMEOUT: ${REDIS_SOCKET_TIMEOUT:-5}
+  RATELIMIT_REDIS_HOST: redis
+  RATELIMIT_REDIS_PORT: ${REDIS_PORT:-6379}
+  RATELIMIT_REDIS_PASSW: ${REDIS_PASSW}
+  RATELIMIT_REDIS_DB: ${RATELIMIT_REDIS_DB:-2}
+  RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-100}
+  RATE_LIMIT_PERIOD: ${RATE_LIMIT_PERIOD:-60}
+  # --- Kafka (только вход доменных событий) ---
+  KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka-1:9092,kafka-2:9092,kafka-3:9092}
+  AUTH_USERS_TOPIC: ${AUTH_USERS_TOPIC:-auth.users}
+  CATALOG_FILMS_TOPIC: ${CATALOG_FILMS_TOPIC:-catalog.films}
+  NOTIFICATIONS_KAFKA_GROUP_ID: ${NOTIFICATIONS_KAFKA_GROUP_ID:-notifications-bridge-v1}
+  # --- Нарезка и таймауты ---
+  NOTIFICATIONS_FANOUT_PAGE_SIZE: ${NOTIFICATIONS_FANOUT_PAGE_SIZE:-1000}
+  NOTIFICATIONS_CONTACTS_BATCH_SIZE: ${NOTIFICATIONS_CONTACTS_BATCH_SIZE:-200}
+  NOTIFICATIONS_HTTP_TIMEOUT_SECONDS: ${NOTIFICATIONS_HTTP_TIMEOUT_SECONDS:-10}
+  # --- Каналы: stub -> smtp одной переменной ---
+  EMAIL_BACKEND: ${EMAIL_BACKEND:-stub}
+  EMAIL_FROM: ${EMAIL_FROM:-no-reply@cinema.local}
+  EMAIL_FROM_NAME: ${EMAIL_FROM_NAME:-Online cinema}
+  SMTP_HOST: ${SMTP_HOST:-mailpit}
+  SMTP_PORT: ${SMTP_PORT:-1025}
+  SMTP_USER: ${SMTP_USER:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  SMTP_USE_TLS: ${SMTP_USE_TLS:-false}
+  SMTP_STARTTLS: ${SMTP_STARTTLS:-false}
+  SMTP_TIMEOUT_SECONDS: ${SMTP_TIMEOUT_SECONDS:-10}
+  SMS_BACKEND: ${SMS_BACKEND:-stub}
+  PUSH_BACKEND: ${PUSH_BACKEND:-stub}
+  NOTIFICATIONS_DEFAULT_LOCALE: ${NOTIFICATIONS_DEFAULT_LOCALE:-ru}
+  # --- Телеметрия ---
+  OTEL_TRACES_EXPORTER: ${OTEL_TRACES_EXPORTER:-otlp}
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+  # --- Доступ к БД авторизации (для интеграционных тестов и скриптов) ---
+  POSTGRES_AUTH_HOST: theatre-db
+  POSTGRES_AUTH_PORT: 5432
+  POSTGRES_AUTH_DB: ${POSTGRES_AUTH_DB}
+  POSTGRES_AUTH_SCHEMA: ${POSTGRES_AUTH_SCHEMA:-auth}
+  POSTGRES_AUTH_APP_USER: ${POSTGRES_AUTH_APP_USER:-auth_app}
+  POSTGRES_AUTH_APP_PASSWORD: ${POSTGRES_AUTH_APP_PASSWORD:?set POSTGRES_AUTH_APP_PASSWORD in .env}
+
+  POSTGRES_HOST: ${NOTIFICATIONS_HOST}
+  POSTGRES_PORT: ${NOTIFICATIONS_PORT}
+
+  # Доступ к БД авторизации
+  POSTGRES_AUTH_ADMIN_USER: ${POSTGRES_AUTH_USER}
+  POSTGRES_AUTH_ADMIN_PASSWORD: ${POSTGRES_AUTH_PASSWORD}
+
+
+  # Доступ к БД уведомлений
+  POSTGRES_NOTIFICATIONS_APP_USER: ${NOTIFICATIONS_APP_USER}
+  POSTGRES_NOTIFICATIONS_APP_PASSWORD: ${NOTIFICATIONS_APP_PASSWORD}
+  POSTGRES_NOTIFICATIONS_DB: ${NOTIFICATIONS_DB}
+
+services:
+  # ==================== RabbitMQ ====================
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-notifications}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
+      RABBITMQ_DEFAULT_VHOST: ${RABBITMQ_VHOST:-notifications}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+      - ./notifications/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - ./notifications/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/99-memory.conf:ro
+    ports:
+      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+      - "5672:5672"
+      - "15692:15692"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    mem_limit: 512m
+    networks: [default]
+    restart: unless-stopped
+
+  # Применение топологии (обменники, очереди, DLX). Падает — сервисы не стартуют.
+  notifications-rabbit-init:
+    build: *notifications-build
+    image: notifications:local
+    command: ["python", "-m", "common.topology"]
+    environment:
+      <<: *notifications-env
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks: [default]
+    restart: "no"
+
+  # ==================== Kafka: новый топик доменных событий auth ====================
+  # Отдельный init вместо правки базового kafka-init: существующие топики не трогаем.
+  notifications-kafka-init:
+    image: apache/kafka:3.9.0
+    entrypoint: ["/bin/bash", "-c"]
+    command: >
+      "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092,kafka-2:9092,kafka-3:9092
+      --create --if-not-exists --topic auth.users --partitions 3 --replication-factor 3
+      --config min.insync.replicas=2 && echo 'auth.users ready'"
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+    networks: [default]
+    restart: "no"
+
+  # ==================== PostgreSQL: БД, схема, роли ====================
+  # Работает и на уже существующем volume: скрипт идемпотентен и обновляет пароли.
+  notifications-db-init:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      NOTIFICATIONS_DB: ${NOTIFICATIONS_DB:-notifications_db}
+      NOTIFICATIONS_SCHEMA: ${NOTIFICATIONS_SCHEMA:-notifications}
+      NOTIFICATIONS_ADMIN_USER: ${NOTIFICATIONS_ADMIN_USER:-notifications_admin}
+      NOTIFICATIONS_ADMIN_PASSWORD: ${NOTIFICATIONS_ADMIN_PASSWORD:?set NOTIFICATIONS_ADMIN_PASSWORD in .env}
+      NOTIFICATIONS_APP_USER: ${NOTIFICATIONS_APP_USER:-notifications_app}
+      NOTIFICATIONS_APP_PASSWORD: ${NOTIFICATIONS_APP_PASSWORD:?set NOTIFICATIONS_APP_PASSWORD in .env}
+    volumes:
+      - ./db-init:/init:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      "PGPASSWORD=$${POSTGRES_PASSWORD} psql -h theatre-db -U $${POSTGRES_USER}
+      -d postgres -v ON_ERROR_STOP=1 -f /init/04-notifications-db.sql &&
+      echo 'notifications DB ready'"
+    depends_on:
+      theatre-db:
+        condition: service_healthy
+    networks: [default]
+    restart: "no"
+
+  notifications-migrations:
+    build: *notifications-build
+    image: notifications:local
+    command: >
+      sh -c "
+      python wait-for-postgres.py &&
+      echo 'Running Alembic migrations for notifications...' &&
+      alembic upgrade head &&
+      echo 'Migrations completed successfully!'
+      "
+    environment:
+      <<: *notifications-env
+    depends_on:
+      notifications-db-init:
+        condition: service_completed_successfully
+      theatre-db:
+        condition: service_healthy
+    networks: [default]
+    restart: "no"
+
+  # ==================== API: центральный узел приёма заявок ====================
+  notifications-api:
+    build: ./notifications
+    expose:
+      - "8005"
+      - "9105"
+    env_file:
+      - ./.env
+    environment:
+      NOTIFICATIONS_API_NAME: notifications-api
+      NOTIFICATIONS_HOST: theatre-db
+      NOTIFICATIONS_PORT: 5432
+      NOTIFICATIONS_DB: ${NOTIFICATIONS_DB}
+      NOTIFICATIONS_SCHEMA: ${NOTIFICATIONS_SCHEMA}
+      NOTIFICATIONS_APP_USER: ${NOTIFICATIONS_APP_USER}
+      NOTIFICATIONS_APP_PASSWORD: ${NOTIFICATIONS_APP_PASSWORD}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}
+      JWT_ALGORITHM: ${JWT_ALGORITHM}
+      AUTH_SERVICE_URL: http://auth-service:8001
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY}
+      # === Auth Redis (blacklist / user_ver) ===
+      REDIS_AUTH_HOST: auth-redis
+      REDIS_AUTH_PORT: 6380
+      REDIS_AUTH_PASSW: ${REDIS_AUTH_PASSW}
+      REDIS_AUTH_DB: ${REDIS_AUTH_DB}
+      REDIS_CONNECT_TIMEOUT: ${REDIS_CONNECT_TIMEOUT}
+      REDIS_SOCKET_TIMEOUT: ${REDIS_SOCKET_TIMEOUT}
+      # === Rate-limit Redis (ДОБАВИТЬ) ===
+      RATELIMIT_REDIS_HOST: redis
+      RATELIMIT_REDIS_PORT: ${REDIS_PORT:-6379}
+      RATELIMIT_REDIS_PASSW: ${REDIS_PASSW}
+      RATELIMIT_REDIS_DB: ${RATELIMIT_REDIS_DB}
+      RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS}
+      RATE_LIMIT_PERIOD: ${RATE_LIMIT_PERIOD}
+      # === RabbitMQ ===
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: ${RABBITMQ_USER}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
+      RABBITMQ_VHOST: notifications
+      # === Telemetry ===
+      OTEL_TRACES_EXPORTER: ${OTEL_TRACES_EXPORTER}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+    depends_on:
+      notifications-migrations:
+        condition: service_completed_successfully
+      notifications-rabbit-init:
+        condition: service_completed_successfully
+      auth-redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      # === ДОБАВИТЬ ===
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8005/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks: [default]
+    restart: unless-stopped
+
+  # ==================== Воркер: нарезка + формирование + отправка ====================
+  notifications-worker:
+    build: *notifications-build
+    image: notifications:local
+    command: ["python", "-m", "worker.main"]
+    ports:
+      - "${NOTIFICATIONS_METRICS_PORT_WORKER:-9106}:9106"
+    environment:
+      <<: *notifications-env
+      NOTIFICATIONS_METRICS_PORT: ${NOTIFICATIONS_METRICS_PORT_WORKER:-9106}
+      NOTIFICATIONS_WORKER_ROLES: ${NOTIFICATIONS_WORKER_ROLES:-fanout,deliver}
+    volumes:
+      - notifications_logs:/opt/app/logs
+    depends_on:
+      notifications-migrations:
+        condition: service_completed_successfully
+      notifications-rabbit-init:
+        condition: service_completed_successfully
+      auth-service:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9106/metrics')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    mem_limit: 384m
+    networks: [default]
+    restart: unless-stopped
+
+  # ==================== Kafka-мост: доменные события -> inbox ====================
+  notifications-bridge:
+    build: *notifications-build
+    image: notifications:local
+    command: ["python", "-m", "bridge.main"]
+    ports:
+      - "${NOTIFICATIONS_METRICS_PORT_BRIDGE:-9107}:9107"
+    environment:
+      <<: *notifications-env
+      NOTIFICATIONS_METRICS_PORT: ${NOTIFICATIONS_METRICS_PORT_BRIDGE:-9107}
+    volumes:
+      - notifications_logs:/opt/app/logs
+    depends_on:
+      notifications-migrations:
+        condition: service_completed_successfully
+      notifications-rabbit-init:
+        condition: service_completed_successfully
+      notifications-kafka-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9107/metrics')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    mem_limit: 192m
+    networks: [default]
+    restart: unless-stopped
+
+  # === Auth relay: auth.user_outbox -> Kafka auth.users ===
+  auth-relay:
+    build: ./auth-service
+    entrypoint: ["python", "relay_user_outbox.py"]
+    environment:
+      POSTGRES_HOST: theatre-db
+      POSTGRES_PORT: 5432
+      POSTGRES_AUTH_DB: ${POSTGRES_AUTH_DB}
+      POSTGRES_AUTH_SCHEMA: ${POSTGRES_AUTH_SCHEMA}
+      POSTGRES_AUTH_APP_USER: ${POSTGRES_AUTH_APP_USER}
+      POSTGRES_AUTH_APP_PASSWORD: ${POSTGRES_AUTH_APP_PASSWORD}
+      KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      AUTH_USERS_TOPIC: auth.users
+      RELAY_BATCH_SIZE: 200
+      RELAY_POLL_INTERVAL: 1.0
+    depends_on:
+      auth-migrations:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    networks: [default]
+    restart: unless-stopped
+    mem_limit: 192m
+
+  # ==================== Relay: outbox -> Rabbit (publisher confirms) ====================
+  notifications-relay:
+    build: *notifications-build
+    image: notifications:local
+    command: ["python", "-m", "relay.main"]
+    ports:
+      - "${NOTIFICATIONS_METRICS_PORT_RELAY:-9108}:9108"
+    environment:
+      <<: *notifications-env
+      NOTIFICATIONS_METRICS_PORT: ${NOTIFICATIONS_METRICS_PORT_RELAY:-9108}
+    volumes:
+      - notifications_logs:/opt/app/logs
+    depends_on:
+      notifications-migrations:
+        condition: service_completed_successfully
+      notifications-rabbit-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9108/metrics')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    mem_limit: 192m
+    networks: [default]
+    restart: unless-stopped
+
+  # ==================== Jaeger: трассировка ====================
+  jaeger:
+    image: jaegertracing/all-in-one:1.53
+    ports:
+      - "16686:16686"  # UI
+      - "4317:4317"    # OTLP gRPC
+      - "4318:4318"    # OTLP HTTP
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    mem_limit: 256m
+    networks: [default]
+    restart: unless-stopped
+
+  # ==================== Mailpit: только для EMAIL_BACKEND=smtp ====================
+  # Профиль, чтобы по умолчанию стенд не тянул лишний контейнер.
+  mailpit:
+    image: axllent/mailpit:latest
+    profiles: ["mail"]
+    ports:
+      - "8025:8025"
+    expose:
+      - "1025"
+    mem_limit: 128m
+    networks: [default]
+    restart: unless-stopped
+
+  # nginx стартует после api: иначе upstream notifications_backend не резолвится.
+  # Сам upstream/location добавляем в батче 9 (configs/).
+  nginx:
+    depends_on:
+      notifications-api:
+        condition: service_healthy
+
+  notifications-tests:
+    build:
+      context: ./notifications
+      dockerfile: Dockerfile.tests
+    env_file: ./.env
+    environment:
+      POSTGRES_HOST: ${POSTGRES_HOST:-theatre-db}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_AUTH_DB: ${POSTGRES_AUTH_DB:-auth_service_db}
+      POSTGRES_AUTH_SCHEMA: ${POSTGRES_AUTH_SCHEMA:-auth}
+      POSTGRES_AUTH_ADMIN_USER: ${POSTGRES_AUTH_USER:-auth_admin}
+      POSTGRES_AUTH_ADMIN_PASSWORD: ${POSTGRES_AUTH_PASSWORD}
+      NOTIFICATIONS_API_URL: http://notifications-api:8005
+      AUTH_SERVICE_URL: http://auth-service:8001
+      CATALOG_SERVICE_URL: http://service:8001
+      PYTHONPATH: /opt/app
+    depends_on:
+      notifications-migrations:
+        condition: service_completed_successfully
+      notifications-api:
+        condition: service_healthy
+      notifications-relay:
+        condition: service_healthy
+      notifications-bridge:
+        condition: service_healthy
+      notifications-worker:
+        condition: service_healthy
+      auth-service:
+        condition: service_started
+    restart: "no"
+
+volumes:
+  rabbitmq_data:
+  notifications_logs:
+
+

@@ -1,0 +1,137 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+      UGC_CONTENT_DB: ugc_content_db
+      UGC_CONTENT_SCHEMA: ugc_content
+      UGC_CONTENT_ADMIN_USER: ugc_content_admin
+      UGC_CONTENT_ADMIN_PASSWORD: secret_ugc_admin
+      UGC_CONTENT_APP_USER: ugc_content_app
+      UGC_CONTENT_APP_PASSWORD: secret_ugc_app
+    volumes:
+      - ../../db-init/03-ugc-content-db.sql:/docker-entrypoint-initdb.d/03_ugc_content.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ugc_content_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [ugc_content_net]
+
+  auth-redis:
+    image: redis:7.2-alpine
+    command: >
+      redis-server --port 6379 --requirepass test-auth-redis-pass
+      --maxmemory 128mb --maxmemory-policy noeviction
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "test-auth-redis-pass", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks: [ugc_content_net]
+
+  # Заглушка internal API auth-service: отвечает на
+  # GET /api/v1/internal/users/{id}/token-version.
+  # stdlib-HTTP без зависимостей
+  auth-stub:
+    image: python:3.12-slim
+    working_dir: /stub
+    command: ["python", "app.py"]
+    volumes:
+      - ./auth_stub:/stub:ro
+    environment:
+      INTERNAL_API_KEY: test-internal-key
+      STUB_PORT: 8000
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    networks: [ugc_content_net]
+
+  ugc-content:
+    build:
+      context: ../../ugc-content
+    command:
+      - sh
+      - -c
+      - >
+        cd /opt/app &&
+        python wait-for-postgres.py &&
+        alembic upgrade head &&
+        cd /opt/app/src &&
+        exec uvicorn main:app --host 0.0.0.0 --port 8004
+    environment:
+      UGC_CONTENT_PROJECT_NAME: ugc-content
+      UGC_CONTENT_HOST: postgres
+      UGC_CONTENT_PORT: 5432
+      UGC_CONTENT_DB: ugc_content_db
+      UGC_CONTENT_SCHEMA: ugc_content
+      UGC_CONTENT_APP_USER: ugc_content_app
+      UGC_CONTENT_APP_PASSWORD: secret_ugc_app
+      UGC_CONTENT_ADMIN_USER: ugc_content_admin
+      UGC_CONTENT_ADMIN_PASSWORD: secret_ugc_admin
+      POSTGRES_ECHO: "False"
+      PG_POOL_SIZE: 5
+      PG_MAX_OVERFLOW: 5
+      PG_POOL_TIMEOUT: 5
+      PG_POOL_RECYCLE: 1800
+      JWT_SECRET_KEY: test-jwt-secret-key-for-ugc-content
+      JWT_ALGORITHM: HS256
+      AUTH_SERVICE_URL: http://auth-stub:8000
+      INTERNAL_API_KEY: test-internal-key
+      REDIS_AUTH_HOST: auth-redis
+      REDIS_AUTH_PORT: 6379
+      REDIS_AUTH_PASSW: test-auth-redis-pass
+      REDIS_AUTH_DB: 1
+      REDIS_CONNECT_TIMEOUT: 5
+      REDIS_SOCKET_TIMEOUT: 5
+      RATELIMIT_REDIS_HOST: auth-redis
+      RATELIMIT_REDIS_PORT: 6379
+      RATELIMIT_REDIS_PASSW: test-auth-redis-pass
+      RATELIMIT_REDIS_DB: 2
+      RATE_LIMIT_REQUESTS: 100000
+      RATE_LIMIT_PERIOD: 60
+      OTEL_TRACES_EXPORTER: none
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://localhost:4317
+    depends_on:
+      postgres:
+        condition: service_healthy
+      auth-redis:
+        condition: service_healthy
+      auth-stub:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8004/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    networks: [ugc_content_net]
+
+  tests:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      SERVICE_URL: http://ugc-content:8004
+      JWT_SECRET_KEY: test-jwt-secret-key-for-ugc-content
+      TEST_PG_HOST: postgres
+      TEST_PG_PORT: 5432
+      TEST_PG_USER: ugc_content_admin
+      TEST_PG_PASSWORD: secret_ugc_admin
+      TEST_PG_DB: ugc_content_db
+      TEST_PG_SCHEMA: ugc_content
+      PYTHONPATH: /tests/src
+    depends_on:
+      ugc-content:
+        condition: service_healthy
+    networks: [ugc_content_net]
+    entrypoint: >
+      sh -c "echo 'Running ugc-content functional tests...' && pytest src -v"
+
+networks:
+  ugc_content_net:
+    driver: bridge

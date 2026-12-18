@@ -1,0 +1,60 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ugc_research
+      POSTGRES_USER: research
+      POSTGRES_PASSWORD: research
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./postgres/initdb:/docker-entrypoint-initdb.d:ro
+    ports: ["5432:5432"]
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U research -d ugc_research"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  mongo:
+    image: mongo:7.0
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: research
+      MONGO_INITDB_ROOT_PASSWORD: research
+      MONGO_INITDB_DATABASE: ugc_research
+    volumes:
+      - mongo_data:/data/db
+      - ./mongo/initdb:/docker-entrypoint-initdb.d:ro
+    ports: ["27017:27017"]
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'db.runCommand(\"ping\").ok' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  runner:
+    build: ./runner
+    volumes:
+      - ./runner:/app
+      - ./results:/app/results
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+    environment:
+      POSTGRES_DSN: postgresql://research:research@postgres:5432/ugc_research
+      MONGO_URI: mongodb://research:research@mongo:27017/ugc_research?authSource=admin
+    working_dir: /app
+    command: sleep infinity
+
+volumes:
+  pg_data:
+  mongo_data:
