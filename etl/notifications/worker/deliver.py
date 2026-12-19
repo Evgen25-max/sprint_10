@@ -1,16 +1,18 @@
 """Доставка одного уведомления.
 
 Порядок шагов и почему именно так:
-  TX1  атомарный захват попытки (attempts < attempt) — повтор не отправит дважды;
-  HTTP контакт получателя и данные фильма — вне транзакции;
-  рендер Jinja2 в песочнице;
-  отправка адаптером;
-  TX2  deliveries + notifications.status, затем ack.
+TX1  атомарный захват попытки с арендой (ревью №1) — повтор не отправит
+     дважды, а просроченный захват умершего воркера переоткрывается;
+HTTP контакт получателя и данные фильма — вне транзакции;
+рендер Jinja2 в песочнице (локаль — из записи уведомления, ревью №3);
+отправка адаптером;
+TX2  deliveries + notifications.status, затем ack.
 
 Честно о гарантиях: между отправкой и TX2 возможен сбой — тогда письмо
 уйдёт повторно при переотправке задачи (at-least-once). Детерминированный
-Message-ID сужает окно дублей; повтор ТОЙ ЖЕ попытки мы не делаем, а
-зависшие 'sending' видны по частичному индексу ix_notifications_pending.
+Message-ID сужает окно дублей. Если захват принадлежит другому воркеру
+(аренда свежая), молча ack'ать НЕЛЬЗЯ: при смерти владельца письмо
+потеряется. Бросаем TransientError — задача вернётся после истечения аренды.
 """
 
 from __future__ import annotations
@@ -19,7 +21,12 @@ import logging
 from uuid import UUID
 
 from common.contracts import DeliverTask
-from common.errors import InvalidTaskError, RecipientNotFoundError, TemplateNotFoundError
+from common.errors import (
+    InvalidTaskError,
+    RecipientNotFoundError,
+    TemplateNotFoundError,
+    TransientError,
+)
 from common.logger import mask_pii
 from common.render import render
 from db.postgres import session_scope
@@ -38,13 +45,22 @@ class DeliverHandler:
         catalog: CatalogClient,
         senders: dict[str, Sender],
         default_locale: str = 'ru',
+        claim_stale_seconds: int = 30,
     ) -> None:
         self._auth = auth
         self._catalog = catalog
         self._senders = senders
         self._default_locale = default_locale
+        self._claim_stale_seconds = claim_stale_seconds
 
-    async def __call__(self, task: DeliverTask, attempt: int) -> None:
+    async def __call__(
+        self,
+        task: DeliverTask,
+        attempt: int,
+        *,
+        claim_stale_seconds: int | None = None,
+    ) -> None:
+        stale = self._claim_stale_seconds if claim_stale_seconds is None else claim_stale_seconds
         async with session_scope() as session:
             repo = WorkerRepo(session)
             notification = await repo.get_notification(task.notification_id)
@@ -53,7 +69,7 @@ class DeliverHandler:
             if notification.status in TERMINAL_STATUSES:
                 metrics.DUPLICATES.labels('notification').inc()
                 return
-            if not await repo.claim_attempt(notification.id, attempt):
+            if not await repo.claim_attempt(notification.id, attempt, stale_after_seconds=stale):
                 if await repo.delivery_sent(notification.id, attempt):
                     await repo.finish_sent(
                         notification,
@@ -64,24 +80,32 @@ class DeliverHandler:
                         provider_message_id=None,
                         duration_ms=0,
                     )
-                metrics.DUPLICATES.labels('attempt').inc()
-                return
+                    metrics.DUPLICATES.labels('attempt').inc()
+                    return
+                # Захват принадлежит другому воркеру или аренда ещё не истекла.
+                # Молча ack'ать нельзя: если владелец умер, письмо потеряется.
+                # TransientError уводит задачу в retry — после истечения аренды
+                # попытка будет захвачена повторно и письмо уйдёт.
+                raise TransientError(
+                    f'Попытка {attempt} уведомления {notification.id} уже захвачена, '
+                    'ждём истечения аренды'
+                )
             channel = notification.channel
             template_code = notification.template_code
             context = dict(notification.context)
             campaign_id = notification.campaign_id
-            locale = self._default_locale
+            # Локаль из записи уведомления (ревью №3). Кампанийный override
+            # сохранён для строк, созданных до миграции 0003.
+            locale = notification.locale or self._default_locale
             if campaign_id is not None:
                 campaign = await repo.get_campaign(campaign_id)
                 if campaign is not None:
                     locale = campaign.locale
-
         try:
             contact = await self._auth.contact(task.user_id)
         except RecipientNotFoundError as exc:
             await self._finish_failed(task, attempt, str(exc), 'recipient_not_found')
             return
-
         recipient = contact.recipient(channel)
         if not recipient:
             await self._finish_skipped(
@@ -92,7 +116,6 @@ class DeliverHandler:
                 'no_contact',
             )
             return
-
         film_id = context.get('film_id')
         if film_id and 'film_title' not in context:
             film = await self._catalog.film(UUID(str(film_id)))
@@ -107,14 +130,12 @@ class DeliverHandler:
                 return
             context['film_title'] = film.get('title') or 'без названия'
             context['film_rating'] = film.get('rating') if film.get('rating') is not None else '—'
-
         render_context = {
             **context,
             'first_name': contact.first_name,
             'last_name': contact.last_name,
         }
         subject, body = await self._render(task, template_code, channel, locale, render_context)
-
         sender = self._senders[channel]
         with metrics.DELIVER_LATENCY.labels(channel).time():
             result = await sender.send(
@@ -123,7 +144,6 @@ class DeliverHandler:
                 body=body,
                 message_id=f'<{task.notification_id}@notifications>',
             )
-
         async with session_scope() as session:
             repo = WorkerRepo(session)
             notification = await repo.get_notification(task.notification_id)

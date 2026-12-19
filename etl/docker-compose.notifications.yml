@@ -1,3 +1,4 @@
+
 # ============================================================================
 # OVERRIDE к базовому docker-compose.yml. Базовый файл НЕ меняется.
 #
@@ -11,7 +12,6 @@
 #   kafka healthy      -> notifications-kafka-init (топик auth.users)
 #   ...всё выше completed_successfully -> api / worker / bridge / relay
 # ============================================================================
-
 x-notifications-build: &notifications-build
   context: ./notifications
   dockerfile: Dockerfile
@@ -93,15 +93,11 @@ x-notifications-env: &notifications-env
   POSTGRES_AUTH_SCHEMA: ${POSTGRES_AUTH_SCHEMA:-auth}
   POSTGRES_AUTH_APP_USER: ${POSTGRES_AUTH_APP_USER:-auth_app}
   POSTGRES_AUTH_APP_PASSWORD: ${POSTGRES_AUTH_APP_PASSWORD:?set POSTGRES_AUTH_APP_PASSWORD in .env}
-
   POSTGRES_HOST: ${NOTIFICATIONS_HOST}
   POSTGRES_PORT: ${NOTIFICATIONS_PORT}
-
   # Доступ к БД авторизации
   POSTGRES_AUTH_ADMIN_USER: ${POSTGRES_AUTH_USER}
   POSTGRES_AUTH_ADMIN_PASSWORD: ${POSTGRES_AUTH_PASSWORD}
-
-
   # Доступ к БД уведомлений
   POSTGRES_NOTIFICATIONS_APP_USER: ${NOTIFICATIONS_APP_USER}
   POSTGRES_NOTIFICATIONS_APP_PASSWORD: ${NOTIFICATIONS_APP_PASSWORD}
@@ -238,7 +234,7 @@ services:
       REDIS_AUTH_DB: ${REDIS_AUTH_DB}
       REDIS_CONNECT_TIMEOUT: ${REDIS_CONNECT_TIMEOUT}
       REDIS_SOCKET_TIMEOUT: ${REDIS_SOCKET_TIMEOUT}
-      # === Rate-limit Redis (ДОБАВИТЬ) ===
+      # === Rate-limit Redis ===
       RATELIMIT_REDIS_HOST: redis
       RATELIMIT_REDIS_PORT: ${REDIS_PORT:-6379}
       RATELIMIT_REDIS_PASSW: ${REDIS_PASSW}
@@ -263,7 +259,6 @@ services:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
-      # === ДОБАВИТЬ ===
       redis:
         condition: service_healthy
     healthcheck:
@@ -356,6 +351,11 @@ services:
         condition: service_completed_successfully
       kafka-init:
         condition: service_completed_successfully
+      # ИЗМЕНЕНИЕ 1: топик auth.users создаёт notifications-kafka-init,
+      # а не базовый kafka-init. Без него первая публикация relay ловит
+      # UNKNOWN_TOPIC_OR_PARTITION (auto-create на брокерах выключен).
+      notifications-kafka-init:
+        condition: service_completed_successfully
     networks: [default]
     restart: unless-stopped
     mem_limit: 192m
@@ -414,7 +414,6 @@ services:
     restart: unless-stopped
 
   # nginx стартует после api: иначе upstream notifications_backend не резолвится.
-  # Сам upstream/location добавляем в батче 9 (configs/).
   nginx:
     depends_on:
       notifications-api:
@@ -449,10 +448,10 @@ services:
         condition: service_healthy
       auth-service:
         condition: service_started
+      auth-relay:
+        condition: service_started
     restart: "no"
 
 volumes:
   rabbitmq_data:
   notifications_logs:
-
-

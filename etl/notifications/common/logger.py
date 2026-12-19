@@ -1,4 +1,5 @@
 """Логи с request_id и маскированием персональной информации.
+
 Фильтр вешается на handlers, а не на logger: так он ловит и записи
 сторонних библиотек (httpx, aio_pika), которые пишут URL с токенами.
 """
@@ -44,17 +45,29 @@ class RequestIdFilter(logging.Filter):
         return True
 
 
+def _mask_arg(value):
+    """Исключения форматируются в %s уже ПОСЛЕ фильтра (ревью №5).
+
+    logger.error('...: %s', exc) передаёт объект Exception, а не строку:
+    без этой ветки текст провайдера с адресом получателя утекал бы в лог
+    мимо маскирования. Приводим к строке и маскируем здесь.
+    """
+    if isinstance(value, BaseException):
+        return mask_pii(str(value))
+    if isinstance(value, str):
+        return mask_pii(value)
+    return value
+
+
 class PiiMaskingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
             record.msg = mask_pii(record.msg)
         if record.args:
             if isinstance(record.args, dict):
-                record.args = {
-                    k: mask_pii(v) if isinstance(v, str) else v for k, v in record.args.items()
-                }
+                record.args = {k: _mask_arg(v) for k, v in record.args.items()}
             else:
-                record.args = tuple(mask_pii(a) if isinstance(a, str) else a for a in record.args)
+                record.args = tuple(_mask_arg(a) for a in record.args)
         return True
 
 
@@ -73,7 +86,6 @@ def configure_logging(level: str = 'INFO', service: str = 'notifications') -> No
         },
     }
     active = ['console']
-
     log_dir = Path(os.getenv('NOTIFICATIONS_LOG_DIR', 'logs'))
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -90,7 +102,6 @@ def configure_logging(level: str = 'INFO', service: str = 'notifications') -> No
     except OSError:
         # Логи в stdout важнее файлового журнала: процесс должен стартовать.
         pass
-
     logging.config.dictConfig(
         {
             'version': 1,

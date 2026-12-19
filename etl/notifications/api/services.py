@@ -60,13 +60,13 @@ class NotificationService:
             validate_template(body.subject, field='subject')
         if body.text:
             validate_template(body.text, field='text')
-
         key = f'custom:{body.event_id}' if body.event_id else f'custom:{uuid4()}'
         notification_id, duplicated = await intake.create_notification(
             self._session,
             user_id=body.user_id,
             channel=body.channel,
             category='custom',
+            locale=body.locale,
             template_code=body.template_code,
             idempotency_key=key,
             context=body.context,
@@ -74,7 +74,6 @@ class NotificationService:
             body_override=body.text,
         )
         await self._commit()
-
         if duplicated:
             metrics.DEDUP.labels('notification').inc()
         else:
@@ -109,7 +108,6 @@ class NotificationService:
             )
         validate_template(template['subject'], field='template.subject')
         validate_template(template['body'], field='template.body')
-
         campaign_id = await intake.create_campaign(
             self._session,
             name=body.name,

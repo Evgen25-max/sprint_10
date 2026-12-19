@@ -1,8 +1,8 @@
 """Схема сервиса уведомлений.
 
-  inbox_events PK(source, event_key)          — повтор доменного события;
-  notifications.idempotency_key UNIQUE        — повтор заявки на то же письмо;
-  deliveries UNIQUE(notification_id, attempt) — повтор записи попытки.
+inbox_events PK(source, event_key)          — повтор доменного события;
+notifications.idempotency_key UNIQUE        — повтор заявки на то же письмо;
+deliveries UNIQUE(notification_id, attempt) — повтор записи попытки.
 
 Персональные данные: subject/body хранятся здесь (это контент уведомления),
 но в логи и трейсы не попадают — за это отвечает common.logger.mask_pii.
@@ -168,6 +168,8 @@ class Notification(_Timestamps, Base):
 
     subject/body заполняет воркер при рендере (до этого пустые строки):
     ФИО и контакты приходят из auth-service только на этапе доставки.
+    locale фиксируется на приёме: одиночное письмо рендерится на языке
+    запроса, а не на дефолте воркера (ревью №3).
     """
 
     __tablename__ = 'notifications'
@@ -202,6 +204,7 @@ class Notification(_Timestamps, Base):
     user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     channel: Mapped[str] = mapped_column(String(8), nullable=False)
     category: Mapped[str] = mapped_column(String(32), nullable=False)
+    locale: Mapped[str] = mapped_column(String(8), nullable=False, server_default=sa_text("'ru'"))
     template_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     subject: Mapped[str] = mapped_column(String(255), nullable=False, server_default=sa_text("''"))
     body: Mapped[str] = mapped_column(Text, nullable=False, server_default=sa_text("''"))
@@ -305,7 +308,6 @@ class Outbox(Base):
     campaign, inbox). Релей публикует с publisher confirms и только после
     подтверждения ставит published_at. Сбой на любом шаге откатывает
     транзакцию — задача остаётся в очереди и переживает рестарт процесса.
-
     Строки не удаляются: published_at — журнал и защита от повторной
     публикации. Частичный индекс не растёт вместе с журналом.
     """

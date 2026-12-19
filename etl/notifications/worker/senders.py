@@ -3,9 +3,13 @@
 stub — пишет факт отправки в лог (получатель маскируется) и возвращает успех.
 smtp — реальная отправка через stdlib smtplib в asyncio.to_thread: блокирующий
 вызов не занимает event loop, новых зависимостей не появляется.
-
 Переключение — одна переменная EMAIL_BACKEND. Интерфейс адаптера не меняется,
 поэтому воркер и тесты не знают, какой backend активен.
+
+Классификация отказов SMTP (ревью №2): решение по КОДУ ответа, а не по классу
+исключения. 4xx — временный отказ (повтор), 5xx — окончательный (DLQ).
+В текст ошибки пишем только коды: ответ сервера может содержать полный
+адрес получателя (ревью №5).
 """
 
 from __future__ import annotations
@@ -99,24 +103,30 @@ class SmtpSender(Sender):
         # меняется, но окно дублей сужается.
         message['Message-ID'] = message_id
         message.set_content(body)
-
         started = time.perf_counter()
         try:
             await asyncio.to_thread(self._send_sync, message)
-        except (
-            smtplib.SMTPRecipientsRefused,
-            smtplib.SMTPSenderRefused,
-            smtplib.SMTPDataError,
-            smtplib.SMTPAuthenticationError,
-        ) as exc:
-            # Провайдер отверг адрес/креды: повтор ничего не изменит.
-            raise ProviderRejectedError(f'SMTP отверг письмо: {exc}') from exc
+        except smtplib.SMTPRecipientsRefused as exc:
+            # Коды per-recipient. Адреса в текст ошибки не пишем — только коды.
+            codes = sorted({int(code) for code, _ in exc.recipients.values()})
+            if codes and all(400 <= code < 500 for code in codes):
+                # Все отказы временные (mailbox busy / greylisting) — повтор.
+                raise ProviderUnavailableError(
+                    f'SMTP временно отклонил получателей: {codes}'
+                ) from exc
+            # Есть хотя бы один 5xx — адрес невалиден, повтор не поможет.
+            raise ProviderRejectedError(f'SMTP отверг получателей: {codes}') from exc
         except smtplib.SMTPResponseException as exc:
+            # SMTPSenderRefused / SMTPDataError / SMTPAuthenticationError —
+            # все наследники SMTPResponseException. Решение по коду, а не
+            # по классу: 451 4.3.0 "Try again later" — временный отказ.
             if exc.smtp_code >= 500:
                 raise ProviderRejectedError(f'SMTP {exc.smtp_code}') from exc
             raise ProviderUnavailableError(f'SMTP {exc.smtp_code}') from exc
         except (OSError, smtplib.SMTPException) as exc:
-            raise ProviderUnavailableError(f'SMTP недоступен: {exc}') from exc
+            # Сеть/таймаут/прочее: временная недоступность. Текст сервера
+            # не пишем — он может содержать адрес получателя.
+            raise ProviderUnavailableError(f'SMTP недоступен: {type(exc).__name__}') from exc
         return SendResult(
             provider=self.name,
             provider_message_id=message_id,
