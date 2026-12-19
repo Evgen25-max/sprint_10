@@ -24,6 +24,7 @@ from common.contracts import (
 from common.errors import (
     InvalidTaskError,
     PermanentError,
+    ProviderRejectedError,
     TemplateRenderError,
     TransientError,
     is_retryable,
@@ -75,7 +76,6 @@ def test_message_is_persistent_and_attempt_in_header():
     with request_context('a' * 32) as rid:
         first = build_message(task, attempt=1)
         second = build_message(task, attempt=2, last_error='smtp timeout')
-
     assert int(first.delivery_mode) == 2, 'сообщение должно переживать рестарт брокера'
     assert first.headers[HEADER_REQUEST_ID] == rid
     assert second.headers[HEADER_ATTEMPT] == 2
@@ -99,7 +99,6 @@ def test_domain_events_parsed_and_junk_ignored():
         ).encode(),
     )
     assert catalog is not None and catalog.event_key == '42'
-
     auth = parse_domain_event(
         'auth.users',
         (
@@ -108,7 +107,6 @@ def test_domain_events_parsed_and_junk_ignored():
         ).encode(),
     )
     assert auth is not None and auth.event_type == 'user.registered'
-
     assert parse_domain_event('auth.users', b'{"event_type":"x"}') is None
     assert parse_domain_event('auth.users', b'{oops') is None
 
@@ -131,6 +129,29 @@ def test_pii_masked_but_timestamp_intact():
     assert 'ivan.petrov@example.com' not in masked
     assert 'secret123' not in masked
     assert '2026-12-18 10:20:30' in mask_pii('at 2026-12-18 10:20:30')
+
+
+def test_exception_in_log_args_is_masked():
+    """Ревью №5: объект исключения в %s форматируется ПОСЛЕ фильтра.
+
+    Фильтр обязан маскировать и BaseException-аргументы, иначе текст
+    провайдера с адресом получателя утечёт в лог мимо маскирования.
+    """
+    import logging
+
+    from common.logger import PiiMaskingFilter
+
+    record = logging.LogRecord(
+        'test',
+        logging.ERROR,
+        __file__,
+        1,
+        'Задача безнадёжна: %s',
+        (ProviderRejectedError('SMTP отверг получателя ivan.petrov@example.com'),),
+        None,
+    )
+    PiiMaskingFilter().filter(record)
+    assert 'ivan.petrov@example.com' not in record.getMessage()
 
 
 def test_request_id_generated_when_absent():

@@ -2,8 +2,8 @@
 """Проверка воркера: логика обработчиков + живая лестница ретраев и DLQ.
 
 Запуск внутри контейнера воркера:
-  docker compose -f docker-compose.yml -f docker-compose.notifications.yml \
-      exec notifications-worker python tools/verify_worker.py
+    docker compose -f docker-compose.yml -f docker-compose.notifications.yml \
+        exec notifications-worker python tools/verify_worker.py
 
 Часть A вызывает обработчики напрямую с подменённым HTTP-транспортом
 (httpx.MockTransport): рендер, статусы, дедуп и нарезка проверяются без
@@ -11,14 +11,20 @@
 в /metrics долгоживущего воркера не появляются — это нормально.
 
 Часть B проверяет транспорт на живом воркере. Два принципиальных момента:
-1)_probe создаётся с СУЩЕСТВУЮЩЕЙ строкой уведомления. Иначе воркер падает
+1) probe создаётся с СУЩЕСТВУЮЩЕЙ строкой уведомления. Иначе воркер падает
    на «уведомление не найдено» (PermanentError) и уходит в DLQ сразу —
    ветка «попытки исчерпаны» и лестница ретраев не проверяются вовсе.
 2) Утверждения строятся на монотонных счётчиках воркера (delta >= 1), а не
    на глубине очередей: посторонний backlog делает проверку глубины
    ложноположительной. Счётчик только растёт, поэтому «вырос» — доказательство.
-"""
 
+Проверка повтора захваченной попытки (ревью №1): свежий захват больше
+НЕ ack'ается молча — он уходит в повтор (TransientError), поэтому ждём
+рост retries, а не duplicates{scope=attempt}. Сценарий детерминирован:
+захват создаётся скриптом напрямую в БД (имитация падения воркера сразу
+после записи 'sending'), поэтому результат не зависит от готовности
+auth-service.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -210,13 +216,13 @@ async def _seed_notification(notification_id: UUID) -> None:
 
 
 async def part_b() -> None:
-    exhausted_id, retry_id = uuid4(), uuid4()
+    exhausted_id, retry_id, crash_id = uuid4(), uuid4(), uuid4()
     await _seed_notification(exhausted_id)
     await _seed_notification(retry_id)
-
+    await _seed_notification(crash_id)
     connection = await aio_pika.connect_robust(amqp_url_from_env(), timeout=10)
     async with connection:
-        channel = await connection.channel()
+        channel = await channel_factory(connection)
         tasks = await channel.declare_exchange(
             TASKS_EXCHANGE, aio_pika.ExchangeType.TOPIC, passive=True
         )
@@ -251,7 +257,6 @@ async def part_b() -> None:
                                       reason='exhausted', target='deliver.email')
             check('DLQ: исчерпанные попытки -> dead_letter{reason=exhausted}',
                   after > before, f'{before} -> {after}')
-
             declared = await channel.declare_queue(dead, passive=True)
             check('DLQ: сообщение легло в очередь и осталось там',
                   declared.declaration_result.message_count >= dead_before + 1,
@@ -271,19 +276,36 @@ async def part_b() -> None:
             check('retry: временный сбой -> retries{delay=5}', after > before,
                   f'{before} -> {after}')
 
-            # Повтор той же попытки не должен отправлять письмо дважды.
-            duplicates_before = _metric(await scrape(), 'notifications_worker_duplicates_total',
-                                        scope='attempt')
-            await tasks.publish(build_message(probe, attempt=1),
-                                routing_key='deliver.email', mandatory=True)
-            duplicates_after = await wait_metric(
-                'notifications_worker_duplicates_total', duplicates_before, 30.0, scope='attempt',
+            # --- Ревью №1: свежий захват не теряется -----------------------
+            # Имитируем падение воркера сразу после записи 'sending':
+            # захват закоммичен, доставки нет. Повтор той же задачи обязан
+            # уйти в повтор (TransientError), а не ack'нуться молча.
+            # duplicates{scope=attempt} теперь срабатывает только на
+            # восстановлении после УСПЕШНОЙ отправки — здесь его не ждём.
+            async with session_scope() as session:
+                claimed = await WorkerRepo(session).claim_attempt(crash_id, 1)
+            check('retry: захват для сценария падения создан', claimed)
+            retries_before = _metric(await scrape(), 'notifications_worker_retries_total',
+                                     delay='5', target='deliver.email')
+            crash_probe = DeliverTask(
+                notification_id=crash_id, user_id=uuid4(), channel='email',
+                template_code='welcome', idempotency_key=f'verify-crash:{crash_id}',
             )
-            check('retry: повтор попытки отсечён захватом',
-                  duplicates_after > duplicates_before,
-                  f'{duplicates_before} -> {duplicates_after}')
+            await tasks.publish(build_message(crash_probe, attempt=1),
+                                routing_key='deliver.email', mandatory=True)
+            retries_after = await wait_metric(
+                'notifications_worker_retries_total', retries_before, 30.0,
+                delay='5', target='deliver.email',
+            )
+            check('retry: свежий захват не теряется (уходит в повтор)',
+                  retries_after > retries_before,
+                  f'{retries_before} -> {retries_after}')
 
         await channel.close()
+
+
+async def channel_factory(connection):
+    return await connection.channel()
 
 
 async def main() -> int:

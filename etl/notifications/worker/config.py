@@ -17,5 +17,12 @@ class Settings(WorkerSettings):
     DEFAULT_LOCALE: str = 'ru'
     SHUTDOWN_GRACE_SECONDS: float = 30.0
 
+    # Аренда попытки доставки (ревью №1). Воркер, умерший после записи
+    # 'sending', блокировал повтор навсегда. Захват старше этого порога
+    # автоматически переоткрывается. Значение обязано превышать худший
+    # путь обработки: AUTH_TIMEOUT_SECONDS + CATALOG_TIMEOUT_SECONDS
+    # + SMTP_TIMEOUT_SECONDS + запас (5 + 5 + 10 < 30).
+    DELIVER_CLAIM_STALE_SECONDS: int = 30
+
 
 settings = Settings()

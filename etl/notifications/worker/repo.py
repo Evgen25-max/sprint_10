@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,14 +27,45 @@ class WorkerRepo:
             )
         ).scalar_one_or_none()
 
-    async def claim_attempt(self, notification_id: UUID, attempt: int) -> bool:
-        """Атомарный захват попытки: повтор той же попытки не отправит письмо дважды."""
+    async def claim_attempt(
+        self,
+        notification_id: UUID,
+        attempt: int,
+        *,
+        stale_after_seconds: int = 30,
+    ) -> bool:
+        """Атомарный захват попытки с арендой (ревью №1).
+
+        Захват разрешён, если:
+        - уведомление не в терминальном статусе;
+        - attempts <= attempt (более новая попытка уже идёт — отказ);
+        - нет СВЕЖЕГО захвата: status='sending' с недавним updated_at значит,
+          что другой воркер прямо сейчас отправляет это письмо;
+        - по этой попытке нет записи об успешной доставке.
+
+        Просроченный захват (воркер умер сразу после записи 'sending',
+        до отправки) автоматически переоткрывается через stale_after_seconds.
+        Без этого повтор задачи навсегда упирался в attempts == attempt,
+        обработчик ack'ал сообщение — и письмо терялось без отправки.
+        """
+        lease = text(f"interval '{int(stale_after_seconds)} seconds'")
         stmt = (
             update(Notification)
             .where(
                 Notification.id == notification_id,
                 Notification.status.notin_(TERMINAL_STATUSES),
-                Notification.attempts < attempt,
+                Notification.attempts <= attempt,
+                or_(
+                    Notification.status != 'sending',
+                    Notification.updated_at < func.now() - lease,
+                ),
+                ~select(Delivery.id)
+                .where(
+                    Delivery.notification_id == notification_id,
+                    Delivery.attempt == attempt,
+                    Delivery.status == 'sent',
+                )
+                .exists(),
             )
             .values(status='sending', attempts=attempt, updated_at=func.now())
             .returning(Notification.id)
@@ -177,7 +208,6 @@ class WorkerRepo:
 
         None — строки нет или она уже терминальна: перезаписывать нельзя,
         иначе успешная доставка могла бы стать 'failed'.
-
         Отдельная ветка recovery: если попытка успела отправить письмо, но
         коммит сорвался, в журнале есть deliveries(sent) — восстанавливаем
         'sent', а не пишем отказ поверх факта отправки.

@@ -91,7 +91,7 @@ Jinja2 в песочнице (`SandboxedEnvironment`) со `StrictUndefined`: о
 для анонса — `film_title`, `film_rating` (из каталога).
 
 ## Тесты
-
+    DC="docker compose -f docker-compose.yml -f docker-compose.notifications.yml"
     $DC build notifications-tests
     $DC run --rm notifications-tests                                        # весь набор
     $DC run --rm notifications-tests pytest -q tests/test_contracts.py       # юнит

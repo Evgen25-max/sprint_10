@@ -2,8 +2,6 @@
 
 Используется и HTTP-API, и Kafka-мостом — чтобы событие из топика и событие
 из HTTP обрабатывались одним кодом (иначе дедуп и маппинг разъедутся).
-
-Модуль НЕ коммитит: транзакцией владеет вызывающий (сервис API или мост).
 """
 
 from __future__ import annotations
@@ -88,6 +86,7 @@ async def create_notification(
     channel: Channel,
     category: str,
     idempotency_key: str,
+    locale: str = 'ru',
     template_code: str | None = None,
     context: dict[str, Any] | None = None,
     subject_override: str | None = None,
@@ -98,9 +97,9 @@ async def create_notification(
     """Возвращает (notification_id, был_ли_дубль).
 
     ON CONFLICT DO NOTHING + RETURNING: один запрос вместо «SELECT, потом INSERT»
-    (后者 дал бы гонку при параллельных заявках с тем же ключом).
     subject/body заполнит воркер: ФИО и контакты приходят из auth-service
-    только на этапе доставки.
+    только на этапе доставки. locale сохраняем сразу (ревью №3): иначе
+    одиночное письмо отрендерится на дефолтном языке воркера.
     """
     ctx = context or {}
     stmt = (
@@ -109,6 +108,7 @@ async def create_notification(
             user_id=user_id,
             channel=channel,
             category=category,
+            locale=locale,
             template_code=template_code,
             status='pending',
             idempotency_key=idempotency_key,
@@ -119,7 +119,6 @@ async def create_notification(
         .returning(Notification.id)
     )
     new_id = (await session.execute(stmt)).scalar_one_or_none()
-
     if new_id is None:
         existing = (
             await session.execute(
@@ -127,7 +126,6 @@ async def create_notification(
             )
         ).scalar_one()
         return UUID(str(existing)), True
-
     task = DeliverTask(
         notification_id=UUID(str(new_id)),
         user_id=user_id,
@@ -214,14 +212,12 @@ async def accept_domain_event(
     ).scalar_one_or_none()
     if claimed is None:
         return IntakeResult('duplicate')
-
     if event.source == 'auth.users':
         result = await _handle_user_event(session, event, headers)
     elif event.source == 'catalog.films':
         result = await _handle_film_event(session, event, headers)
     else:
         result = IntakeResult('ignored', reason=f'неизвестный источник {event.source}')
-
     await _finish_inbox(
         session,
         event,
@@ -238,7 +234,6 @@ async def _handle_user_event(
         user_id = UUID(str(event.payload['user_id']))
     except (KeyError, TypeError, ValueError):
         return IntakeResult('ignored', reason='payload.user_id отсутствует или невалиден')
-
     if event.event_type == 'user.registered':
         notification_id, duplicated = await create_notification(
             session,
@@ -252,7 +247,6 @@ async def _handle_user_event(
         return IntakeResult(
             'duplicate' if duplicated else 'accepted', notification_id=notification_id
         )
-
     # user.deleted: не отправляем то, что ещё в очереди.
     cancelled = await session.execute(
         update(Notification)
@@ -274,7 +268,6 @@ async def _handle_film_event(
         film_id = UUID(str(event.payload['film_id']))
     except (KeyError, TypeError, ValueError):
         return IntakeResult('ignored', reason='payload.film_id отсутствует или невалиден')
-
     # Каталог шлёт upsert на любое изменение. Маркер гарантирует один анонс.
     marker = (
         await session.execute(
@@ -294,7 +287,6 @@ async def _handle_film_event(
     ).scalar_one_or_none()
     if marker is None:
         return IntakeResult('ignored', reason='анонс фильма уже поставлен в очередь')
-
     campaign_id = await create_campaign(
         session,
         name=f'Новый фильм {film_id}',

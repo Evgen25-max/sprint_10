@@ -36,19 +36,19 @@ class FanoutHandler:
             context = dict(campaign.context)
             batch_size = min(task.batch_size, campaign.batch_size)
             await repo.start_campaign(task.campaign_id)
-
-        # Повторная доставка старой страницы: курсор уже ушёл вперёд.
-        if task.audience_after is not None and cursor is not None and task.audience_after < cursor:
-            metrics.DUPLICATES.labels('fanout_page').inc()
-            return
-
+            # Повторная доставка старой страницы: курсор уже ушёл вперёд.
+            if (
+                task.audience_after is not None
+                and cursor is not None
+                and task.audience_after < cursor
+            ):
+                metrics.DUPLICATES.labels('fanout_page').inc()
+                return
         # --- Сеть вне транзакции -------------------------------------------
         user_ids, next_after = await self._auth.audience(cursor, batch_size)
-
         missing_template = False
         created = 0
         completed = False
-
         # --- TX2: страница и следующая задача в одной транзакции -----------
         async with session_scope() as session:
             repo = WorkerRepo(session)
@@ -58,7 +58,17 @@ class FanoutHandler:
             if locked.status in ('completed', 'cancelled', 'failed'):
                 metrics.DUPLICATES.labels('campaign').inc()
                 return
-
+            # Ревью №4: пока мы ходили в auth-service, курсор мог уйти вперёд.
+            # Второй воркер с той же страницей не должен ни считать её повторно,
+            # ни ставить продолжение в очередь ещё раз. Проверка ПОД блокировкой:
+            # - audience_after=None — первая страница: любой прогресс = дубль;
+            # - audience_after < cursor_after — страница уже обработана;
+            # - audience_after == cursor_after — легитимное продолжение.
+            if locked.cursor_after is not None and (
+                task.audience_after is None or task.audience_after < locked.cursor_after
+            ):
+                metrics.DUPLICATES.labels('fanout_page').inc()
+                return
             if not user_ids:
                 await repo.advance_campaign(
                     task.campaign_id,
@@ -77,6 +87,7 @@ class FanoutHandler:
                         user_id=user_id,
                         channel=channel,
                         category='campaign',
+                        locale=locale,
                         template_code=template_code,
                         idempotency_key=campaign_key(task.campaign_id, user_id, channel),
                         context=context,
@@ -84,7 +95,6 @@ class FanoutHandler:
                     )
                     if not duplicated:
                         created += 1
-
                 last_id = user_ids[-1]
                 completed = next_after is None
                 await repo.advance_campaign(
@@ -103,7 +113,6 @@ class FanoutHandler:
                             batch_size=batch_size,
                         ),
                     )
-
         # --- Отказ фиксируем в отдельной транзакции, затем бросаем ---------
         if missing_template:
             error = f'Шаблон {template_code}/{channel}/{locale} не найден'
@@ -111,7 +120,6 @@ class FanoutHandler:
                 await WorkerRepo(session).fail_campaign(task.campaign_id, error)
             logger.error('Кампания %s остановлена: %s', task.campaign_id, error)
             raise TemplateNotFoundError(template_code)
-
         metrics.CAMPAIGN_PAGES.inc()
         metrics.CAMPAIGN_RECIPIENTS.inc(created)
         logger.info(
